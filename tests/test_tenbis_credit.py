@@ -168,7 +168,94 @@ class Schedule(unittest.TestCase):
         import plistlib
         plist = plistlib.loads(scheduler.launchd_plist(CFG))
         self.assertEqual([x["Weekday"] for x in plist["StartCalendarInterval"]], [0, 1, 2, 3, 4])
-        self.assertEqual(plist["ProgramArguments"][-3:], ["-m", "tenbis_credit", "run"])
+        self.assertEqual(plist["ProgramArguments"][-4:], ["-m", "tenbis_credit", "run", "--scheduled"])
+
+
+class MissedRun(unittest.TestCase):
+    """launchd runs a job missed in sleep on the next wake, maybe the next morning."""
+
+    def at(self, day, hh, mm):
+        return dt.datetime.combine(day, dt.time(hh, mm, 5))
+
+    def test_on_time_or_later_that_evening_runs(self):
+        for hh, mm in ((22, 0), (22, 3), (23, 59)):
+            self.assertIsNone(runner.late_run(CFG, self.at(THURSDAY, hh, mm)))
+
+    def test_missed_run_starting_next_morning_is_skipped(self):
+        self.assertIn("missed", runner.late_run(CFG, self.at(THURSDAY, 8, 30)))
+
+    def test_scheduled_run_skips_before_touching_network(self):
+        from tenbis_credit import cli
+        morning = self.at(THURSDAY, 8, 30)
+
+        class Morning(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return morning
+
+        with mock.patch.object(dt, "datetime", Morning), \
+                mock.patch.object(cli, "_wait_for_internet") as wait, \
+                mock.patch.object(cli, "client") as make_client_, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._run_and_report(CFG, dry_run=False, force=False, scheduled=True), 0)
+        wait.assert_not_called()
+        make_client_.assert_not_called()
+
+
+class Wake(unittest.TestCase):
+    def test_wakes_minutes_before_the_run(self):
+        cfg = {**CFG, "wake_minutes_before": 5}
+        self.assertEqual(scheduler.wake_schedule(cfg), (CFG["days"], 21, 55))
+        self.assertEqual(scheduler.pmset_wake_args(cfg),
+                         ["pmset", "repeat", "wakeorpoweron", "MTWRU", "21:55:00"])
+
+    def test_run_after_midnight_wakes_the_evening_before(self):
+        cfg = {**CFG, "time": "00:02", "wake_minutes_before": 5, "days": ["sun", "thu"]}
+        self.assertEqual(scheduler.wake_schedule(cfg), (["sat", "wed"], 23, 57))
+        self.assertEqual(scheduler.pmset_wake_args(cfg)[3:], ["WS", "23:57:00"])
+
+    def test_keep_awake_job_starts_at_the_wake(self):
+        import plistlib
+        plist = plistlib.loads(scheduler.keep_awake_plist({**CFG, "wake_minutes_before": 5}))
+        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/caffeinate", "-i", "-t", "900"])
+        self.assertEqual({(x["Hour"], x["Minute"]) for x in plist["StartCalendarInterval"]}, {(21, 55)})
+
+    def test_setting_is_validated(self):
+        for bad in (-1, 61, "5", True):
+            with self.assertRaises(ValueError):
+                config.validate({**CFG, "wake_minutes_before": bad})
+        config.validate({**CFG, "wake_minutes_before": 5})
+
+
+class WaitForInternet(unittest.TestCase):
+    def fake(self, failures):
+        """connect fails `failures` times; time advances only when sleeping."""
+        state = {"now": 0.0, "calls": 0}
+
+        def connect(addr, timeout):
+            state["calls"] += 1
+            if state["calls"] <= failures:
+                raise OSError("network is unreachable")
+            return mock.Mock()
+
+        def sleep(s):
+            state["now"] += s
+        return dict(connect=connect, sleep=sleep, clock=lambda: state["now"])
+
+    def test_online_returns_at_once(self):
+        self.assertEqual(runner.wait_for_internet("h", **self.fake(0)), 0)
+
+    def test_waits_for_the_network_to_come_back(self):
+        told = []
+        waited = runner.wait_for_internet("h", timeout=300, interval=10,
+                                          on_wait=lambda: told.append(1), **self.fake(3))
+        self.assertEqual((waited, told), (30, [1]))
+
+    def test_gives_up_after_timeout(self):
+        self.assertIsNone(runner.wait_for_internet("h", timeout=60, interval=10, **self.fake(99)))
+
+    def test_checks_the_10bis_api_host(self):
+        self.assertEqual(runner.internet_host(CFG), "api.10bis.co.il")
 
 
 class Run(unittest.TestCase):

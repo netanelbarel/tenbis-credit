@@ -21,6 +21,9 @@ DEFAULTS = {
     "min_amount": 1.0,
     "max_amount_per_run": 1000.0,
     "notify": True,
+    # macOS: wake the computer this many minutes before each run (set with
+    # `sudo pmset repeat`, so it needs your admin password once). 0 = off.
+    "wake_minutes_before": 0,
     # Override individual URLs from api.ENDPOINTS if 10bis moves one.
     "endpoints": {},
 }
@@ -87,6 +90,9 @@ def validate(cfg: dict):
     hh, _, mm = str(cfg["time"]).partition(":")
     if not (hh.isdigit() and mm.isdigit() and int(hh) < 24 and int(mm) < 60):
         raise ValueError(f"time must be HH:MM, got {cfg['time']!r}")
+    wake = cfg["wake_minutes_before"]
+    if isinstance(wake, bool) or not isinstance(wake, int) or not 0 <= wake <= 60:
+        raise ValueError(f"wake_minutes_before must be a whole number from 0 to 60, got {wake!r}")
 
 
 def write_private(path: str, text: str):

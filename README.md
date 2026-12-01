@@ -32,6 +32,7 @@ Move today's leftover now? (y/n) [y]:
   option under your card in the 10bis app, you're good.
 - Python 3.9+ on macOS, Windows or Linux, and a computer that's on (or wakes) in the
   evening. Budgets reset at midnight, so a day the computer sleeps through is not moved.
+  On macOS, setup can [wake the Mac](#waking-the-computer) before each run.
 
 ## Install
 
@@ -58,7 +59,9 @@ From source: `pipx install git+https://github.com/netanelbarel/tenbis-credit`.
 
 1. **Login** is the same one-time code 10bis sends by SMS or email. The resulting session
    cookies are saved in your profile, readable only by you, and never sent anywhere but 10bis.
-2. **Every run** first renews the session (as the website does), so you don't have to log
+2. **Every run** first checks that 10bis is reachable. Right after a wake the network can
+   take a moment, so it waits up to 5 minutes for it, then reports "no internet" and
+   moves nothing. It then renews the session (as the website does), so you don't have to log
    in again as long as it runs regularly.
 3. It reads how much each card may move to Credit (`availableAmount`), and moves all of
    it, up to `max_amount_per_run`, when that card's budget is about to reset (below).
@@ -81,6 +84,23 @@ turning that on in the app is the official way. Cards that already have it on ar
 
 Scheduling uses the OS's own scheduler: **launchd** on macOS, **cron** on Linux and
 **Task Scheduler** on Windows. There's no background process of its own.
+A scheduled run that starts before its time (macOS runs a job it missed while asleep as
+soon as the Mac wakes, often the next morning) moves nothing, so it can't empty the new
+day's budget. Manual `tenbis-credit run` works at any time.
+
+### Waking the computer
+
+On macOS, setup asks whether to wake the Mac 5 minutes before each run. It sets this with
+`sudo pmset repeat wakeorpoweron`, so it asks for your admin password once, and adds a
+small launchd job that runs `caffeinate` so the Mac stays awake until the run is done.
+
+- Keep a laptop plugged in: on battery, or with the lid closed, it may not wake.
+- macOS allows one repeating power schedule. If you already have one, setup asks before
+  replacing it, and `schedule remove` clears it.
+- Check it with `pmset -g sched`. To test, set `time` a few minutes ahead, run
+  `tenbis-credit schedule install`, then `pmset sleepnow`, and read `log.jsonl` afterwards.
+
+Windows and Linux can't do this yet: keep the computer on, or set a wake in your OS's power settings.
 
 ## Settings
 
@@ -94,9 +114,10 @@ Scheduling uses the OS's own scheduler: **launchd** on macOS, **cron** on Linux 
 | `max_amount_per_run` | `1000` | Safety cap per card per run, in ₪ |
 | `min_amount` | `1` | Skip when less than this is available |
 | `notify` | `true` | Desktop notifications |
+| `wake_minutes_before` | `0` | macOS: wake the Mac this many minutes (1–60) before each run. `0` turns it off |
 | `endpoints` | `{}` | Override a 10bis URL if 10bis moves one (see `api.py`) |
 
-After editing `days` or `time`, run `tenbis-credit schedule install` again.
+After editing `days`, `time` or `wake_minutes_before`, run `tenbis-credit schedule install` again.
 Run history: `~/.local/state/tenbis-credit/log.jsonl` (Windows: `%LOCALAPPDATA%\tenbis-credit\`).
 
 ## בעברית בקצרה

@@ -5,15 +5,63 @@ import calendar
 import datetime as dt
 import json
 import os
+import socket
+import time
+import urllib.parse
 
 from . import config
-from .api import Card, Client, SessionExpired, TenbisError
+from .api import ENDPOINTS, Card, Client, SessionExpired, TenbisError
+
+INTERNET_WAIT_SECONDS = 300  # a computer that just woke can take a while to rejoin Wi-Fi
+INTERNET_RETRY_SECONDS = 10
+
+
+def internet_host(cfg: dict) -> str:
+    """The host every run starts with, so "online" means "10bis is reachable"."""
+    url = {**ENDPOINTS, **cfg.get("endpoints", {})}["refresh"]
+    return urllib.parse.urlparse(url).hostname
+
+
+def wait_for_internet(host: str, timeout: float = INTERNET_WAIT_SECONDS,
+                      interval: float = INTERNET_RETRY_SECONDS, on_wait=None,
+                      connect=socket.create_connection, sleep=time.sleep,
+                      clock=time.monotonic) -> float | None:
+    """Wait until host:443 accepts a connection. Returns seconds waited, or None on timeout."""
+    start = clock()
+    first = True
+    while True:
+        try:
+            connect((host, 443), timeout=5).close()
+            return clock() - start
+        except OSError:  # no network, DNS failure, refused, timed out
+            if clock() - start >= timeout:
+                return None
+            if first and on_wait:
+                on_wait()
+            first = False
+            sleep(interval)
 
 
 def scheduled_today(cfg: dict, today: dt.date) -> tuple[bool, str]:
     if config.DAYS[today.weekday()] not in cfg["days"]:
         return False, f"{today:%A} is not a scheduled day"
     return True, ""
+
+
+def late_run(cfg: dict, now: dt.datetime) -> str | None:
+    """Why a scheduled run should not move anything now, or None if it's on time.
+
+    launchd runs a job it missed while the computer slept as soon as it wakes. A run
+    missed on Sunday evening could then start Monday morning, count as Monday's, and
+    move Monday's whole budget before lunch. Only a run that starts on a scheduled day,
+    at or after the scheduled time, is the real one (before midnight is ensured by the date).
+    """
+    hh, mm = (int(x) for x in cfg["time"].split(":"))
+    scheduled = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if now < scheduled - dt.timedelta(minutes=1):
+        return (f"started at {now:%H:%M}, before the {cfg['time']} run time: "
+                "a run missed while the computer slept, so nothing was moved")
+    return None
 
 
 def card_due(card: Card, cfg: dict, today: dt.date) -> tuple[bool, str]:

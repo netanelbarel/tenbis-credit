@@ -21,7 +21,7 @@ def run_command() -> list[str]:
     if sys.platform == "win32":
         pythonw = os.path.join(os.path.dirname(python), "pythonw.exe")
         python = pythonw if os.path.exists(pythonw) else python  # no console window
-    return [python, "-m", "tenbis_credit", "run"]
+    return [python, "-m", "tenbis_credit", "run", "--scheduled"]
 
 
 def install(cfg: dict) -> str:
@@ -41,13 +41,91 @@ def remove() -> str:
 
 
 def describe(cfg: dict) -> str:
-    return f"{'/'.join(d.capitalize() for d in cfg['days'])} at {cfg['time']}"
+    text = f"{'/'.join(d.capitalize() for d in cfg['days'])} at {cfg['time']}"
+    if cfg.get("wake_minutes_before") and sys.platform == "darwin":
+        text += f", waking the Mac {cfg['wake_minutes_before']} min before"
+    return text
+
+
+# ---------- waking the computer (macOS) ----------
+
+PMSET_DAY = {"mon": "M", "tue": "T", "wed": "W", "thu": "R", "fri": "F", "sat": "S", "sun": "U"}
+WAKE_LABEL = LABEL + ".wake"
+
+
+def wake_schedule(cfg: dict) -> tuple[list[str], int, int]:
+    """Days, hour and minute of the wake, wake_minutes_before ahead of the run.
+
+    A run just after midnight wakes the previous evening, so its days shift back one.
+    """
+    hh, mm = (int(x) for x in cfg["time"].split(":"))
+    minute = hh * 60 + mm - cfg["wake_minutes_before"]
+    days = cfg["days"]
+    if minute < 0:
+        minute += 24 * 60
+        days = [config.DAYS[config.DAYS.index(d) - 1] for d in days]
+    return days, minute // 60, minute % 60
+
+
+def pmset_wake_args(cfg: dict) -> list[str]:
+    days, hh, mm = wake_schedule(cfg)
+    letters = "".join(PMSET_DAY[d] for d in config.DAYS if d in days)  # pmset order: MTWRFSU
+    return ["pmset", "repeat", "wakeorpoweron", letters, f"{hh:02d}:{mm:02d}:00"]
+
+
+def pmset_repeating_events() -> str:
+    """Any repeating power schedule already on this Mac (macOS allows only one)."""
+    res = subprocess.run(["pmset", "-g", "sched"], capture_output=True, text=True)
+    out = res.stdout if res.returncode == 0 else ""
+    start = out.find("Repeating power events")
+    if start < 0:
+        return ""
+    lines = out[start:].splitlines()[1:]
+    return "\n".join(l for l in lines if l.startswith(" ")).strip()
+
+
+def _sudo(args: list[str]) -> bool:
+    """sudo, asking for the password only when there's someone to ask."""
+    cmd = ["sudo"] + ([] if sys.stdin.isatty() else ["-n"]) + args
+    return subprocess.run(cmd).returncode == 0
+
+
+def set_wake(cfg: dict) -> tuple[bool, str]:
+    args = pmset_wake_args(cfg)
+    if _sudo(args):
+        days, hh, mm = wake_schedule(cfg)
+        return True, f"Mac wakes {'/'.join(d.capitalize() for d in days)} at {hh:02d}:{mm:02d}"
+    return False, "could not set the wake. Run it yourself: sudo " + " ".join(args)
+
+
+def remove_wake() -> str:
+    """Note: this clears the Mac's whole repeating power schedule, which macOS keeps as one."""
+    if not pmset_repeating_events():
+        return "no wake schedule set"
+    if _sudo(["pmset", "repeat", "cancel"]):
+        return "removed the wake schedule"
+    return "could not remove the wake schedule. Run it yourself: sudo pmset repeat cancel"
+
+
+def keep_awake_plist(cfg: dict) -> bytes:
+    """A scheduled wake with nobody at the keyboard can fall back asleep before the run.
+
+    This holds the Mac awake from the wake until a few minutes after the run.
+    """
+    days, hh, mm = wake_schedule(cfg)
+    seconds = (cfg["wake_minutes_before"] + 10) * 60
+    return plistlib.dumps({
+        "Label": WAKE_LABEL,
+        "ProgramArguments": ["/usr/bin/caffeinate", "-i", "-t", str(seconds)],
+        "StartCalendarInterval": [{"Weekday": LAUNCHD_WEEKDAY[d], "Hour": hh, "Minute": mm}
+                                  for d in days],
+    })
 
 
 # ---------- macOS ----------
 
-def launchd_plist_path() -> str:
-    return os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
+def launchd_plist_path(label: str = LABEL) -> str:
+    return os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
 
 
 def launchd_plist(cfg: dict) -> bytes:
@@ -55,7 +133,7 @@ def launchd_plist(cfg: dict) -> bytes:
     return plistlib.dumps({
         "Label": LABEL,
         "ProgramArguments": run_command(),
-        # launchd runs a missed job on wake; runner.scheduled_today skips wrong days.
+        # launchd runs a missed job on wake; runner.late_run and scheduled_today skip it.
         "StartCalendarInterval": [{"Weekday": LAUNCHD_WEEKDAY[d], "Hour": hh, "Minute": mm}
                                   for d in cfg["days"]],
         "StandardOutPath": os.path.join(config.state_dir(), "scheduler.out.log"),
@@ -68,19 +146,25 @@ def _launchd_install(cfg: dict) -> str:
     path = launchd_plist_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     _launchd_remove()
-    with open(path, "wb") as f:
-        f.write(launchd_plist(cfg))
-    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", path], check=True)
+    jobs = [(path, launchd_plist(cfg))]
+    if cfg.get("wake_minutes_before"):
+        jobs.append((launchd_plist_path(WAKE_LABEL), keep_awake_plist(cfg)))
+    for job_path, plist in jobs:
+        with open(job_path, "wb") as f:
+            f.write(plist)
+        subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", job_path], check=True)
     return f"launchd job {LABEL}: {describe(cfg)}"
 
 
 def _launchd_remove() -> str:
-    path = launchd_plist_path()
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
-    if os.path.exists(path):
-        os.remove(path)
-        return f"removed {path}"
-    return "no launchd job installed"
+    removed = []
+    for label in (LABEL, WAKE_LABEL):
+        path = launchd_plist_path(label)
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
+        if os.path.exists(path):
+            os.remove(path)
+            removed.append(path)
+    return f"removed {', '.join(removed)}" if removed else "no launchd job installed"
 
 
 # ---------- Linux / other Unix ----------

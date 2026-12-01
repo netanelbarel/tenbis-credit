@@ -103,8 +103,15 @@ def cmd_setup(args, cfg):
     cfg["days"] = [d.strip().lower()[:3] for d in
                    ask("Work days", ",".join(cfg["days"])).split(",") if d.strip()]
     cfg["time"] = ask("Time (HH:MM, 24h)", cfg["time"])
+    had_wake = cfg["wake_minutes_before"] > 0
+    if sys.platform == "darwin":
+        print("\nA sleeping Mac misses the run. It can wake itself 5 minutes before")
+        print("(laptops: only when plugged in). This needs your admin password once.")
+        wake = ask("Wake the Mac before each run? (y/n)", "y" if had_wake else "n") == "y"
+        cfg["wake_minutes_before"] = (cfg["wake_minutes_before"] or 5) if wake else 0
     config.save(cfg)
     print(f"✓ {scheduler.install(cfg)}")
+    _apply_wake(cfg, had_wake)
 
     today = dt.date.today()
     due_now = [c for c in cards if runner.card_due(c, cfg, today)[0] and c.available >= cfg["min_amount"]]
@@ -116,8 +123,31 @@ def cmd_setup(args, cfg):
 
 # ---------- run / status ----------
 
-def _run_and_report(cfg: dict, dry_run: bool, force: bool) -> int:
+def _wait_for_internet(cfg: dict):
+    """Right after a wake the network may not be back yet. Raises TenbisError if it never comes."""
+    today = dt.date.today()
+    host = runner.internet_host(cfg)
+    waited = runner.wait_for_internet(
+        host, on_wait=lambda: print(f"No connection to {host} yet, waiting up to "
+                                    f"{runner.INTERNET_WAIT_SECONDS // 60} min..."))
+    if waited is None:
+        raise TenbisError(f"no internet: could not reach {host} for "
+                          f"{runner.INTERNET_WAIT_SECONDS // 60} min")
+    if dt.date.today() != today:  # budgets reset at midnight: this is a new day's budget now
+        raise TenbisError("the internet came back after midnight, so nothing was moved")
+    if waited >= 1:
+        runner.log_event(action="warn", reason=f"waited {waited:.0f}s for the internet")
+
+
+def _run_and_report(cfg: dict, dry_run: bool, force: bool, scheduled: bool = False) -> int:
+    if scheduled:
+        reason = runner.late_run(cfg, dt.datetime.now())
+        if reason:
+            runner.log_event(action="skip", reason=reason)
+            print(f"- {reason}")
+            return 0
     try:
+        _wait_for_internet(cfg)
         events = runner.run(client(cfg), cfg, dry_run=dry_run, force=force)
     except SessionExpired as e:
         runner.log_event(action="error", error=f"session expired: {e}")
@@ -148,7 +178,7 @@ def _notify(cfg: dict, message: str):
 
 
 def cmd_run(args, cfg):
-    sys.exit(_run_and_report(cfg, dry_run=args.dry_run, force=args.force))
+    sys.exit(_run_and_report(cfg, dry_run=args.dry_run, force=args.force, scheduled=args.scheduled))
 
 
 def cmd_status(args, cfg):
@@ -178,14 +208,45 @@ def cmd_status(args, cfg):
             print(f"    {e['ts'].replace('T', ' ')}  {detail}")
 
 
+def _apply_wake(cfg: dict, had_wake: bool):
+    """Set (or clear) the macOS wake. Never fails the schedule install around it."""
+    if not cfg["wake_minutes_before"]:
+        if had_wake and sys.platform == "darwin":
+            print(scheduler.remove_wake())
+        return
+    if sys.platform != "darwin":
+        print("Note: waking the computer is only supported on macOS for now.")
+        return
+    existing = scheduler.pmset_repeating_events()
+    if existing and not had_wake:
+        print(f"This Mac already has a repeating power schedule:\n  {existing}")
+        print("macOS keeps only one, so the wake would replace it.")
+        if not sys.stdin.isatty() or ask("Replace it? (y/n)", "n") != "y":
+            print("Wake not set; the run happens only if the Mac is awake.")
+            return
+    if sys.stdin.isatty():
+        print("Setting the wake (sudo pmset). Enter your Mac password if asked:")
+    ok, msg = scheduler.set_wake(cfg)
+    print(("✓ " if ok else "! ") + msg)
+
+
 def cmd_schedule(args, cfg):
-    print(scheduler.install(cfg) if args.action == "install" else scheduler.remove())
+    wake = cfg["wake_minutes_before"] > 0
+    if args.action == "install":
+        print(scheduler.install(cfg))
+        _apply_wake(cfg, had_wake=wake)
+    else:
+        print(scheduler.remove())
+        if wake and sys.platform == "darwin":
+            print(scheduler.remove_wake())
 
 
 def cmd_uninstall(args, cfg):
     if not args.yes and ask("Remove the schedule, your saved 10bis login and settings? (y/n)", "n") != "y":
         return
     print(scheduler.remove())
+    if cfg["wake_minutes_before"] and sys.platform == "darwin":
+        print(scheduler.remove_wake())
     for d in {config.config_dir(), config.state_dir()}:
         shutil.rmtree(d, ignore_errors=True)
     print("Removed settings and session. Uninstall the package with: pipx uninstall tenbis-credit")
@@ -223,9 +284,11 @@ def main(argv: list[str] | None = None):
     s = sub.add_parser("run", help="move the leftover now (what the schedule runs)")
     s.add_argument("--dry-run", action="store_true", help="show what would move, move nothing")
     s.add_argument("--force", action="store_true", help="run even on a non-scheduled day")
+    s.add_argument("--scheduled", action="store_true",
+                   help=argparse.SUPPRESS)  # set by the schedule: skip runs missed while asleep
     s.set_defaults(fn=cmd_run)
 
-    s = sub.add_parser("schedule", help="install or remove the scheduled run")
+    s = sub.add_parser("schedule", help="install or remove the scheduled run (and the Mac wake)")
     s.add_argument("action", choices=["install", "remove"])
     s.set_defaults(fn=cmd_schedule)
 
