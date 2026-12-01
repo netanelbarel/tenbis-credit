@@ -76,12 +76,19 @@ def pmset_wake_args(cfg: dict) -> list[str]:
 def pmset_repeating_events() -> str:
     """Any repeating power schedule already on this Mac (macOS allows only one)."""
     res = subprocess.run(["pmset", "-g", "sched"], capture_output=True, text=True)
-    out = res.stdout if res.returncode == 0 else ""
-    start = out.find("Repeating power events")
-    if start < 0:
-        return ""
-    lines = out[start:].splitlines()[1:]
-    return "\n".join(l for l in lines if l.startswith(" ")).strip()
+    return parse_repeating_events(res.stdout if res.returncode == 0 else "")
+
+
+def parse_repeating_events(sched: str) -> str:
+    """The indented lines under "Repeating power events:", up to the next heading
+    (such as "Scheduled power events:", the one-time wakes macOS sets itself)."""
+    events, inside = [], False
+    for line in sched.splitlines():
+        if not line.startswith(" "):
+            inside = line.startswith("Repeating power events")
+        elif inside:
+            events.append(line.strip())
+    return "\n".join(events)
 
 
 def _sudo(args: list[str]) -> bool:

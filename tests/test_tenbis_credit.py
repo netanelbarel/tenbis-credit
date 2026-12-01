@@ -220,6 +220,16 @@ class Wake(unittest.TestCase):
         self.assertEqual(plist["ProgramArguments"], ["/usr/bin/caffeinate", "-i", "-t", "900"])
         self.assertEqual({(x["Hour"], x["Minute"]) for x in plist["StartCalendarInterval"]}, {(21, 55)})
 
+    def test_reads_only_repeating_events(self):
+        sched = ("Repeating power events:\n"
+                 "  wakepoweron at 11:55AM Some days\n"
+                 "Scheduled power events:\n"
+                 " [0]  wake at 12/01/2026 16:15:00 by 'com.apple.alarm'\n")
+        self.assertEqual(scheduler.parse_repeating_events(sched), "wakepoweron at 11:55AM Some days")
+        only_one_time = "Scheduled power events:\n [0]  wake at 12/01/2026 16:15:00\n"
+        self.assertEqual(scheduler.parse_repeating_events(only_one_time), "")
+        self.assertEqual(scheduler.parse_repeating_events(""), "")
+
     def test_setting_is_validated(self):
         for bad in (-1, 61, "5", True):
             with self.assertRaises(ValueError):
