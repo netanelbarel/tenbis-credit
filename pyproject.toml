@@ -7,7 +7,7 @@ name = "tenbis-credit"
 dynamic = ["version"]
 description = "Move your unused 10bis budget into 10bis Credit automatically, every work day."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Netanel Barel" }]
 keywords = ["10bis", "tenbis", "meal budget", "automation"]

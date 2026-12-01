@@ -30,7 +30,7 @@ Move today's leftover now? (y/n) [y]:
 
 - Your employer has to allow moving budget to 10bis Credit. If you see a "load to credit"
   option under your card in the 10bis app, you're good.
-- Python 3.9+ on macOS, Windows or Linux, and a computer that's on (or wakes) in the
+- Python 3.10+ on macOS, Windows or Linux, and a computer that's on (or wakes) in the
   evening. Budgets reset at midnight, so a day the computer sleeps through is not moved.
   On macOS, setup can [wake the Mac](#waking-the-computer) before each run.
 
